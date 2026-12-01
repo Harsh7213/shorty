@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels: { app: rabbitmq }
+  template:
+    metadata:
+      labels: { app: rabbitmq }
+    spec:
+      enableServiceLinks: false   # avoids injected RABBITMQ_PORT=tcp://... env var
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:4-alpine
+          ports:
+            - containerPort: 5672
+          env:
+            - { name: RABBITMQ_DEFAULT_USER, value: shorty }
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom: { secretKeyRef: { name: shorty-secrets, key: RABBITMQ_PASSWORD } }
+          readinessProbe:
+            tcpSocket: { port: 5672 }
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/rabbitmq }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests: { storage: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+spec:
+  clusterIP: None
+  selector: { app: rabbitmq }
+  ports:
+    - port: 5672

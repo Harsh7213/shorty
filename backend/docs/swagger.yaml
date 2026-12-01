@@ -54,6 +54,73 @@ definitions:
         example: your-password
         type: string
     type: object
+  controllers.OrganizationLink:
+    properties:
+      country_codes:
+        items:
+          type: string
+        type: array
+      created_at:
+        type: string
+      created_by:
+        properties:
+          display_name:
+            type: string
+          email:
+            type: string
+          user_id:
+            type: integer
+        type: object
+      expires_at:
+        type: string
+      id:
+        type: integer
+      long_url:
+        type: string
+      short_url:
+        type: string
+      short_url_code:
+        type: string
+      status:
+        type: string
+      total_clicks:
+        type: integer
+    type: object
+  controllers.OrganizationLinksPage:
+    properties:
+      has_more:
+        type: boolean
+      links:
+        items:
+          $ref: '#/definitions/controllers.OrganizationLink'
+        type: array
+      organization_count:
+        type: integer
+      total_count:
+        type: integer
+    type: object
+  controllers.OrganizationSummary:
+    properties:
+      active_links:
+        type: integer
+      top_links:
+        items:
+          $ref: '#/definitions/controllers.OrganizationSummaryLink'
+        type: array
+      total_clicks:
+        type: integer
+      total_links:
+        type: integer
+    type: object
+  controllers.OrganizationSummaryLink:
+    properties:
+      id:
+        type: integer
+      short_url:
+        type: string
+      total_clicks:
+        type: integer
+    type: object
   controllers.RegisterUserRequest:
     properties:
       display_name:
@@ -673,18 +740,45 @@ paths:
         name: organizationID
         required: true
         type: integer
+      - description: Maximum links to return (max 100)
+        in: query
+        name: limit
+        type: integer
+      - description: Number of matching links to skip
+        in: query
+        name: offset
+        type: integer
+      - description: Filter by short or destination URL
+        in: query
+        name: search
+        type: string
+      - description: Filter by status
+        enum:
+        - active
+        - disabled
+        - revoked
+        - expired
+        in: query
+        name: status
+        type: string
+      - default: recent
+        description: Sort order
+        enum:
+        - recent
+        - clicks_desc
+        - clicks_asc
+        in: query
+        name: sort
+        type: string
       produces:
       - application/json
       responses:
         "200":
           description: OK
           schema:
-            items:
-              additionalProperties: true
-              type: object
-            type: array
+            $ref: '#/definitions/controllers.OrganizationLinksPage'
         "400":
-          description: Invalid organization ID
+          description: Invalid organization ID, pagination parameters, status, or sort order
           schema:
             type: string
         "401":
@@ -844,6 +938,42 @@ paths:
       summary: Remove an organization member
       tags:
       - Organizations
+  /api/v1/org/{organizationID}/summary:
+    get:
+      parameters:
+      - description: Organization ID
+        in: path
+        name: organizationID
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/controllers.OrganizationSummary'
+        "400":
+          description: Invalid organization ID
+          schema:
+            type: string
+        "401":
+          description: Authentication required
+          schema:
+            type: string
+        "403":
+          description: No access to this organization
+          schema:
+            type: string
+        "500":
+          description: Failed to load organization summary
+          schema:
+            type: string
+      security:
+      - BearerAuth: []
+      summary: Get organization summary
+      tags:
+      - Links
   /api/v1/qr/{code}:
     get:
       description: Available to all members of the link's organization.

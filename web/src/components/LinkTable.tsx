@@ -6,6 +6,7 @@ import LinkRoundedIcon from '@mui/icons-material/LinkRounded';
 import QrCode2RoundedIcon from '@mui/icons-material/QrCode2Rounded';
 import TuneRoundedIcon from '@mui/icons-material/TuneRounded';
 import type { ShortLink } from '../api/api';
+import LoadMoreTrigger from './LoadMoreTrigger';
 
 const localTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const localDateTimeFormatter = new Intl.DateTimeFormat(undefined, {
@@ -32,6 +33,11 @@ export default function LinkTable({
   canManageLinks,
   showCountries = true,
   links,
+  emptyTitle,
+  emptyMessage,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
   currentTime,
   onCopy,
   onQRCode,
@@ -41,23 +47,32 @@ export default function LinkTable({
   canManageLinks: boolean;
   showCountries?: boolean;
   links: ShortLink[];
+  emptyTitle?: string;
+  emptyMessage?: string;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   currentTime: number;
   onCopy: (url: string) => void;
   onQRCode: (link: ShortLink) => void;
   onToggle: (link: ShortLink) => void;
   onRevoke: (link: ShortLink) => void;
 }) {
+  const defaultEmptyMessage = canManageLinks
+    ? 'Create your first short link to see it here.'
+    : 'There are no links in this workspace yet.';
+
   return !links.length ? (
     <>
       <Box className="empty-links">
         <span className="empty-icon">
           <LinkRoundedIcon className="link-icon" />
         </span>
-        <Typography sx={{ fontWeight: 700 }}>No links yet</Typography>
+        <Typography sx={{ fontWeight: 700 }}>
+          {emptyTitle ?? 'No links yet'}
+        </Typography>
         <Typography variant="body2" color="text.secondary">
-          {canManageLinks
-            ? 'Create your first short link to see it here.'
-            : 'There are no links in this workspace yet.'}
+          {emptyMessage ?? defaultEmptyMessage}
         </Typography>
       </Box>
     </>
@@ -179,6 +194,13 @@ export default function LinkTable({
           </tbody>
         </table>
       </Box>
+      {onLoadMore && (
+        <LoadMoreTrigger
+          hasMore={hasMore}
+          loading={loadingMore}
+          onLoadMore={onLoadMore}
+        />
+      )}
     </>
   );
 }

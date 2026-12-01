@@ -1,4 +1,5 @@
 const API_BASE_URL = "/api/v1";
+export const ORGANIZATION_LINK_PAGE_SIZE = 50;
 
 export interface User {
   id: number;
@@ -40,6 +41,33 @@ export interface ShortLink {
   };
   total_clicks: number;
   country_codes: string[];
+}
+
+export interface OrganizationLinksPage {
+  links: ShortLink[];
+  has_more: boolean;
+  total_count: number;
+  organization_count: number;
+}
+
+export type LinkStatusFilter =
+  | "all"
+  | "active"
+  | "disabled"
+  | "revoked"
+  | "expired";
+
+export type LinkSortOrder = "recent" | "clicks_desc" | "clicks_asc";
+
+export interface OrganizationSummary {
+  total_links: number;
+  total_clicks: number;
+  active_links: number;
+  top_links: {
+    id: number;
+    short_url: string;
+    total_clicks: number;
+  }[];
 }
 
 export interface OrganizationAnalytics {
@@ -185,8 +213,32 @@ export function removeOrganizationMember(
   });
 }
 
-export function getOrganizationLinks(organizationId: number) {
-  return request<ShortLink[]>(`/org/${organizationId}/links`);
+export function getOrganizationLinks(
+  organizationId: number,
+  options: {
+    limit: number;
+    offset: number;
+    search?: string;
+    status?: Exclude<LinkStatusFilter, "all">;
+    sort?: LinkSortOrder;
+  },
+) {
+  const query = new URLSearchParams({
+    limit: String(options.limit),
+    offset: String(options.offset),
+    ...(options.search ? { search: options.search } : {}),
+    ...(options.status ? { status: options.status } : {}),
+    ...(options.sort && options.sort !== "recent"
+      ? { sort: options.sort }
+      : {}),
+  });
+  return request<OrganizationLinksPage>(
+    `/org/${organizationId}/links?${query.toString()}`,
+  );
+}
+
+export function getOrganizationSummary(organizationId: number) {
+  return request<OrganizationSummary>(`/org/${organizationId}/summary`);
 }
 
 export function getLinkAnalytics(

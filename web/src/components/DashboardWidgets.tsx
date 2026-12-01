@@ -17,6 +17,7 @@ import {
 import { getLinkAnalytics } from '../api/api';
 import type { OrganizationAnalytics, ShortLink } from '../api/api';
 import { errorMessage } from '../utils/errors';
+import LoadMoreTrigger from './LoadMoreTrigger';
 
 export function StatCard({
   label,
@@ -257,13 +258,23 @@ export function CountryClicksChart({
 export function LinkAnalyticsTable({
   organizationId,
   links,
+  hasMore,
+  loadingMore,
+  onLoadMore,
   loading,
-  error
+  error,
+  controls,
+  emptyMessage
 }: {
   organizationId: number | '';
   links: ShortLink[];
+  hasMore: boolean;
+  loadingMore: boolean;
+  onLoadMore: () => void;
   loading: boolean;
   error: string;
+  controls?: ReactNode;
+  emptyMessage: string;
 }) {
   const [period, setPeriod] = useState<OrganizationAnalytics['period']>('week');
   const [inspectedLink, setInspectedLink] = useState<ShortLink | null>(null);
@@ -365,6 +376,7 @@ export function LinkAnalyticsTable({
               Inspect a link to load its analytics
             </Typography>
           </Box>
+          {controls}
         </Box>
         {loading ? (
           <CenteredLoader />
@@ -379,63 +391,73 @@ export function LinkAnalyticsTable({
         ) : (
           <>
             {links.length ? (
-              <Box className="table-scroll">
-                <table className="links-table link-analytics-table">
-                  <thead>
-                    <tr>
-                      <th>LINK</th>
-                      <th>ALL-TIME CLICKS</th>
-                      <th>DAILY VISITS</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {links.map((link) => (
-                      <tr key={link.id}>
-                        <td>
-                          <Box className="link-cell">
-                            <a
-                              className="short-link"
-                              href={link.short_url}
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              {link.short_url}
-                            </a>
-                            <span className="destination" title={link.long_url}>
-                              {link.long_url}
-                            </span>
-                          </Box>
-                        </td>
-                        <td>
-                          <span className="click-count">
-                            {link.total_clicks.toLocaleString()}
-                          </span>
-                        </td>
-                        <td>
-                          <Button
-                            size="small"
-                            onClick={() => {
-                              setInspectedData(null);
-                              setInspectedLink(link);
-                              loadInspectedLink(link, period);
-                            }}
-                            aria-label={`Inspect daily visits for ${link.short_url}`}
-                          >
-                            Inspect
-                          </Button>
-                        </td>
+              <>
+                <Box className="table-scroll">
+                  <table className="links-table link-analytics-table">
+                    <thead>
+                      <tr>
+                        <th>LINK</th>
+                        <th>ALL-TIME CLICKS</th>
+                        <th>DAILY VISITS</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </Box>
+                    </thead>
+                    <tbody>
+                      {links.map((link) => (
+                        <tr key={link.id}>
+                          <td>
+                            <Box className="link-cell">
+                              <a
+                                className="short-link"
+                                href={link.short_url}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                {link.short_url}
+                              </a>
+                              <span
+                                className="destination"
+                                title={link.long_url}
+                              >
+                                {link.long_url}
+                              </span>
+                            </Box>
+                          </td>
+                          <td>
+                            <span className="click-count">
+                              {link.total_clicks.toLocaleString()}
+                            </span>
+                          </td>
+                          <td>
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                setInspectedData(null);
+                                setInspectedLink(link);
+                                loadInspectedLink(link, period);
+                              }}
+                              aria-label={`Inspect daily visits for ${link.short_url}`}
+                            >
+                              Inspect
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </Box>
+                <LoadMoreTrigger
+                  hasMore={hasMore}
+                  loading={loadingMore}
+                  onLoadMore={onLoadMore}
+                />
+              </>
             ) : (
               <Typography
                 className="analytics-message"
                 color="text.secondary"
                 variant="body2"
               >
-                Create a link to see its access graph here.
+                {emptyMessage}
               </Typography>
             )}
           </>

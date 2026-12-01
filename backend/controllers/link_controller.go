@@ -1,8 +1,10 @@
 package controllers
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -14,6 +16,11 @@ import (
 	"github.com/Harsh7213/shorty/db"
 	"github.com/Harsh7213/shorty/handlers"
 	"github.com/Harsh7213/shorty/models"
+)
+
+const (
+	defaultOrganizationLinksPageSize = 50
+	maxOrganizationLinksPageSize     = 100
 )
 
 // CreateLink creates a short link or returns an existing link with the same destination and expiry.
@@ -331,8 +338,13 @@ func GetLinkStats(w http.ResponseWriter, r *http.Request) {
 // @Produce json
 // @Security BearerAuth
 // @Param organizationID path int true "Organization ID"
-// @Success 200 {array} map[string]interface{}
-// @Failure 400 {string} string "Invalid organization ID"
+// @Param limit query int false "Maximum links to return (max 100)"
+// @Param offset query int false "Number of matching links to skip"
+// @Param search query string false "Filter by short or destination URL"
+// @Param status query string false "Filter by status" Enums(active,disabled,revoked,expired)
+// @Param sort query string false "Sort order" Enums(recent,clicks_desc,clicks_asc) default(recent)
+// @Success 200 {object} OrganizationLinksPage
+// @Failure 400 {string} string "Invalid organization ID, pagination parameters, status, or sort order"
 // @Failure 401 {string} string "Authentication required"
 // @Failure 403 {string} string "No access to this organization"
 // @Failure 500 {string} string "Failed to list organization links"
@@ -352,53 +364,135 @@ func ListOrganizationLinks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rows, err := db.DB.QueryContext(r.Context(), `
-		SELECT l.id, l.long_url, l.short_url_code, l.status, l.expires_at,
-		l.created_at, l.created_by_user_id, l.created_by_email,
-		l.created_by_display_name, COUNT(c.id),
-		string_agg(DISTINCT c.country_code, ',' ORDER BY c.country_code)
-			FILTER (WHERE c.country_code IS NOT NULL)
-		FROM shorty.links l
-		LEFT JOIN shorty.click_events c ON c.link_id = l.id
-		WHERE l.organization_id = $1
-		GROUP BY l.id
-		ORDER BY l.created_at DESC`, organizationID)
+	limit, offset, err := parseOrganizationLinksPagination(r)
+	if err != nil {
+		http.Error(w, "Invalid pagination parameters", http.StatusBadRequest)
+		return
+	}
+	search := strings.TrimSpace(r.URL.Query().Get("search"))
+	statusFilter, sortOrder, err := parseOrganizationLinkFilters(r)
+	if err != nil {
+		http.Error(w, "Invalid status or sort filter", http.StatusBadRequest)
+		return
+	}
+
+	page := OrganizationLinksPage{Links: make([]OrganizationLink, 0)}
+	if err := db.DB.QueryRowContext(r.Context(),
+		`SELECT COUNT(*) FROM shorty.links WHERE organization_id = $1`,
+		organizationID,
+	).Scan(&page.OrganizationCount); err != nil {
+		http.Error(w, "Failed to count organization links", http.StatusInternalServerError)
+		return
+	}
+
+	filteredLinksCTE := `
+		WITH filtered_links AS (
+			SELECT l.id, l.long_url, l.short_url_code, l.status, l.expires_at,
+				l.created_at, l.created_by_user_id, l.created_by_email,
+				l.created_by_display_name, COUNT(*) OVER() AS total_count
+			FROM shorty.links l
+			WHERE l.organization_id = $1
+			  AND (
+				$6 = ''
+				OR ($6 = 'active' AND l.status = 'active'
+					AND (l.expires_at IS NULL OR l.expires_at > NOW()))
+				OR ($6 = 'disabled' AND l.status = 'disabled')
+				OR ($6 = 'revoked' AND l.status = 'revoked')
+				OR ($6 = 'expired' AND l.status = 'active'
+					AND l.expires_at <= NOW())
+			  )
+			  AND (
+				$4 = ''
+				OR STRPOS(LOWER(l.long_url), LOWER($4)) > 0
+				OR STRPOS(LOWER(l.short_url_code), LOWER($4)) > 0
+				OR STRPOS(LOWER($5 || l.short_url_code), LOWER($4)) > 0
+			  )
+		),
+	`
+	var linksQuery string
+	if sortOrder == "clicks_desc" || sortOrder == "clicks_asc" {
+		sortDirection := "DESC"
+		if sortOrder == "clicks_asc" {
+			sortDirection = "ASC"
+		}
+		linksQuery = filteredLinksCTE + `
+		click_counts AS (
+			SELECT c.link_id, COUNT(*) AS total_clicks
+			FROM shorty.click_events c
+			JOIN filtered_links f ON f.id = c.link_id
+			GROUP BY c.link_id
+		),
+		paged_links AS (
+			SELECT f.*, COALESCE(cc.total_clicks, 0) AS total_clicks
+			FROM filtered_links f
+			LEFT JOIN click_counts cc ON cc.link_id = f.id
+			ORDER BY COALESCE(cc.total_clicks, 0) ` + sortDirection + `, f.created_at DESC, f.id DESC
+			LIMIT $2 OFFSET $3
+		),
+		link_countries AS (
+			SELECT c.link_id,
+				string_agg(DISTINCT c.country_code, ',' ORDER BY c.country_code)
+					FILTER (WHERE c.country_code IS NOT NULL) AS country_codes
+			FROM shorty.click_events c
+			JOIN paged_links p ON p.id = c.link_id
+			GROUP BY c.link_id
+		)
+		SELECT p.id, p.long_url, p.short_url_code, p.status, p.expires_at,
+			p.created_at, p.created_by_user_id, p.created_by_email,
+			p.created_by_display_name, p.total_count, p.total_clicks,
+			c.country_codes
+		FROM paged_links p
+		LEFT JOIN link_countries c ON c.link_id = p.id
+		ORDER BY p.total_clicks ` + sortDirection + `, p.created_at DESC, p.id DESC`
+	} else {
+		linksQuery = filteredLinksCTE + `
+		paged_links AS (
+			SELECT *
+			FROM filtered_links
+			ORDER BY created_at DESC, id DESC
+			LIMIT $2 OFFSET $3
+		),
+		link_stats AS (
+			SELECT c.link_id, COUNT(*) AS total_clicks,
+				string_agg(DISTINCT c.country_code, ',' ORDER BY c.country_code)
+					FILTER (WHERE c.country_code IS NOT NULL) AS country_codes
+			FROM shorty.click_events c
+			JOIN paged_links p ON p.id = c.link_id
+			GROUP BY c.link_id
+		)
+		SELECT p.id, p.long_url, p.short_url_code, p.status, p.expires_at,
+			p.created_at, p.created_by_user_id, p.created_by_email,
+			p.created_by_display_name, p.total_count,
+			COALESCE(s.total_clicks, 0), s.country_codes
+		FROM paged_links p
+		LEFT JOIN link_stats s ON s.link_id = p.id
+		ORDER BY p.created_at DESC, p.id DESC`
+	}
+
+	rows, err := db.DB.QueryContext(r.Context(), linksQuery,
+		organizationID, limit+1, offset, search, os.Getenv("DOMAIN"), statusFilter)
 	if err != nil {
 		http.Error(w, "Failed to list organization links", http.StatusInternalServerError)
 		return
 	}
 	defer rows.Close()
 
-	type organizationLink struct {
-		ID           int64      `json:"id"`
-		LongURL      string     `json:"long_url"`
-		ShortURLCode string     `json:"short_url_code"`
-		ShortURL     string     `json:"short_url"`
-		Status       string     `json:"status"`
-		ExpiresAt    *time.Time `json:"expires_at"`
-		CreatedAt    time.Time  `json:"created_at"`
-		CreatedBy    struct {
-			UserID      *int64 `json:"user_id"`
-			Email       string `json:"email"`
-			DisplayName string `json:"display_name"`
-		} `json:"created_by"`
-		TotalClicks  int64    `json:"total_clicks"`
-		CountryCodes []string `json:"country_codes"`
-	}
-	links := make([]organizationLink, 0)
 	for rows.Next() {
-		var link organizationLink
+		var link OrganizationLink
 		var expiresAt sql.NullTime
 		var createdByUserID sql.NullInt64
 		var countryCodes sql.NullString
+		var totalCount int64
 		if err := rows.Scan(
 			&link.ID, &link.LongURL, &link.ShortURLCode, &link.Status,
 			&expiresAt, &link.CreatedAt, &createdByUserID,
-			&link.CreatedBy.Email, &link.CreatedBy.DisplayName, &link.TotalClicks, &countryCodes,
+			&link.CreatedBy.Email, &link.CreatedBy.DisplayName, &totalCount,
+			&link.TotalClicks, &countryCodes,
 		); err != nil {
 			http.Error(w, "Failed to read organization links", http.StatusInternalServerError)
 			return
 		}
+		page.TotalCount = totalCount
 		link.CountryCodes = make([]string, 0)
 		if countryCodes.Valid {
 			link.CountryCodes = strings.Split(countryCodes.String, ",")
@@ -411,17 +505,174 @@ func ListOrganizationLinks(w http.ResponseWriter, r *http.Request) {
 			link.ExpiresAt = &expiry
 		}
 		link.ShortURL = os.Getenv("DOMAIN") + link.ShortURLCode
-		links = append(links, link)
+		page.Links = append(page.Links, link)
 	}
 	if err := rows.Err(); err != nil {
 		http.Error(w, "Failed to read organization links", http.StatusInternalServerError)
 		return
 	}
+	if len(page.Links) > limit {
+		page.HasMore = true
+		page.Links = page.Links[:limit]
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(links); err != nil {
+	if err := json.NewEncoder(w).Encode(page); err != nil {
 		log.Printf("failed to write organization links response: %v", err)
 	}
+}
+
+func parseOrganizationLinksPagination(r *http.Request) (int, int64, error) {
+	limit := defaultOrganizationLinksPageSize
+	if value := r.URL.Query().Get("limit"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return 0, 0, err
+		}
+		if parsed < 1 {
+			return 0, 0, errors.New("limit must be positive")
+		}
+		if parsed < maxOrganizationLinksPageSize {
+			limit = parsed
+		} else {
+			limit = maxOrganizationLinksPageSize
+		}
+	}
+
+	var offset int64
+	if value := r.URL.Query().Get("offset"); value != "" {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return 0, 0, err
+		}
+		if parsed < 0 {
+			return 0, 0, errors.New("offset cannot be negative")
+		}
+		offset = parsed
+	}
+	return limit, offset, nil
+}
+
+func parseOrganizationLinkFilters(r *http.Request) (string, string, error) {
+	status := r.URL.Query().Get("status")
+	switch status {
+	case "", "active", "disabled", "revoked", "expired":
+	default:
+		return "", "", errors.New("invalid status filter")
+	}
+
+	sortOrder := r.URL.Query().Get("sort")
+	switch sortOrder {
+	case "", "recent":
+		sortOrder = "recent"
+	case "clicks_desc", "clicks_asc":
+	default:
+		return "", "", errors.New("invalid sort order")
+	}
+	return status, sortOrder, nil
+}
+
+// GetOrganizationSummary returns all-workspace link and click totals.
+// @Summary Get organization summary
+// @Tags Links
+// @Produce json
+// @Security BearerAuth
+// @Param organizationID path int true "Organization ID"
+// @Success 200 {object} OrganizationSummary
+// @Failure 400 {string} string "Invalid organization ID"
+// @Failure 401 {string} string "Authentication required"
+// @Failure 403 {string} string "No access to this organization"
+// @Failure 500 {string} string "Failed to load organization summary"
+// @Router /api/v1/org/{organizationID}/summary [get]
+func GetOrganizationSummary(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.UserID(r)
+	if !ok {
+		http.Error(w, "Authentication required", http.StatusUnauthorized)
+		return
+	}
+	organizationID, err := strconv.ParseInt(r.PathValue("organizationID"), 10, 64)
+	if err != nil || organizationID < 1 {
+		http.Error(w, "A valid organizationID is required", http.StatusBadRequest)
+		return
+	}
+	if !hasOrganizationReadAccess(w, userID, organizationID) {
+		return
+	}
+
+	summary, err := loadOrganizationSummary(r.Context(), organizationID)
+	if err != nil {
+		http.Error(w, "Failed to load organization summary", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(summary); err != nil {
+		log.Printf("failed to write organization summary response: %v", err)
+	}
+}
+
+func loadOrganizationSummary(ctx context.Context, organizationID int64) (OrganizationSummary, error) {
+	rows, err := db.DB.QueryContext(ctx, `
+		WITH link_clicks AS MATERIALIZED (
+			SELECT l.id, l.short_url_code, l.status, l.expires_at, COUNT(c.id) AS total_clicks
+			FROM shorty.links l
+			LEFT JOIN shorty.click_events c ON c.link_id = l.id
+			WHERE l.organization_id = $1
+			GROUP BY l.id
+		),
+		summary AS (
+			SELECT COUNT(*) AS total_links,
+				COALESCE(SUM(total_clicks), 0) AS total_clicks,
+				COUNT(*) FILTER (
+					WHERE status = 'active'
+					  AND (expires_at IS NULL OR expires_at > NOW())
+				) AS active_links
+			FROM link_clicks
+		),
+		top_links AS (
+			SELECT id, short_url_code, total_clicks
+			FROM link_clicks
+			ORDER BY total_clicks DESC, id DESC
+			LIMIT 4
+		)
+		SELECT summary.total_links, summary.total_clicks, summary.active_links,
+			top_links.id, top_links.short_url_code, top_links.total_clicks
+		FROM summary
+		LEFT JOIN top_links ON TRUE
+		ORDER BY top_links.total_clicks DESC NULLS LAST, top_links.id DESC`,
+		organizationID)
+	if err != nil {
+		return OrganizationSummary{}, err
+	}
+	defer rows.Close()
+
+	summary := OrganizationSummary{TopLinks: make([]OrganizationSummaryLink, 0, 4)}
+	for rows.Next() {
+		var id sql.NullInt64
+		var code sql.NullString
+		var clicks sql.NullInt64
+		if err := rows.Scan(
+			&summary.TotalLinks, &summary.TotalClicks, &summary.ActiveLinks,
+			&id, &code, &clicks,
+		); err != nil {
+			return OrganizationSummary{}, err
+		}
+		if !id.Valid {
+			continue
+		}
+		if !code.Valid || !clicks.Valid {
+			return OrganizationSummary{}, errors.New("incomplete top link summary")
+		}
+		summary.TopLinks = append(summary.TopLinks, OrganizationSummaryLink{
+			ID:          id.Int64,
+			ShortURL:    os.Getenv("DOMAIN") + code.String,
+			TotalClicks: clicks.Int64,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return OrganizationSummary{}, err
+	}
+	return summary, nil
 }
 
 // GetLinkAnalytics returns daily and country click totals for an organization.

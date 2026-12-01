@@ -3,13 +3,15 @@ import AddRoundedIcon from '@mui/icons-material/AddRounded';
 import ArrowOutwardRoundedIcon from '@mui/icons-material/ArrowOutwardRounded';
 import BarChartRoundedIcon from '@mui/icons-material/BarChartRounded';
 import LinkRoundedIcon from '@mui/icons-material/LinkRounded';
-import type { ShortLink } from '../api/api';
+import type { OrganizationSummary, ShortLink } from '../api/api';
 import { CenteredLoader, StatCard } from './DashboardWidgets';
 import LinkTable from './LinkTable';
 
 export default function OverviewPanel({
   userName,
   canManageLinks,
+  summary,
+  summaryLoading,
   links,
   linksLoading,
   currentTime,
@@ -22,6 +24,8 @@ export default function OverviewPanel({
 }: {
   userName: string;
   canManageLinks: boolean;
+  summary: OrganizationSummary | null;
+  summaryLoading: boolean;
   links: ShortLink[];
   linksLoading: boolean;
   currentTime: number;
@@ -32,18 +36,7 @@ export default function OverviewPanel({
   onToggle: (link: ShortLink) => void;
   onRevoke: (link: ShortLink) => void;
 }) {
-  const activeLinks = links.filter(
-    (link) =>
-      link.status === 'active' &&
-      (!link.expires_at || new Date(link.expires_at).getTime() > currentTime)
-  );
-  const totalClicks = links.reduce(
-    (total, link) => total + link.total_clicks,
-    0
-  );
-  const topLinks = [...links]
-    .sort((a, b) => b.total_clicks - a.total_clicks)
-    .slice(0, 4);
+  const topLinks = summary?.top_links ?? [];
   const maxClicks = Math.max(1, ...topLinks.map((link) => link.total_clicks));
 
   return (
@@ -70,21 +63,21 @@ export default function OverviewPanel({
       <Box className="stats-grid">
         <StatCard
           label="Total links"
-          value={links.length.toLocaleString()}
+          value={summary?.total_links.toLocaleString() ?? '—'}
           icon={<LinkRoundedIcon className="link-icon" />}
           tone="purple"
           footnote="Across your workspace"
         />
         <StatCard
           label="Total clicks"
-          value={totalClicks.toLocaleString()}
+          value={summary?.total_clicks.toLocaleString() ?? '—'}
           icon={<BarChartRoundedIcon />}
           tone="mint"
           footnote="All-time link visits"
         />
         <StatCard
           label="Active links"
-          value={activeLinks.length.toLocaleString()}
+          value={summary?.active_links.toLocaleString() ?? '—'}
           icon={<ArrowOutwardRoundedIcon />}
           tone="orange"
           footnote="Ready to redirect"
@@ -130,32 +123,40 @@ export default function OverviewPanel({
             <Typography variant="body2" color="text.secondary" sx={{ mb: 2.5 }}>
               Ranked by all-time clicks
             </Typography>
-            {topLinks.length ? (
-              topLinks.map((link) => (
-                <Box className="top-link-row" key={link.id}>
-                  <Box className="top-link-title">
-                    <span className="top-link-dot" />
-                    <Typography variant="body2" noWrap title={link.short_url}>
-                      {link.short_url}
-                    </Typography>
-                    <strong>{link.total_clicks.toLocaleString()}</strong>
+            {summaryLoading ? (
+              <CenteredLoader />
+            ) : summary ? (
+              topLinks.length ? (
+                topLinks.map((link) => (
+                  <Box className="top-link-row" key={link.id}>
+                    <Box className="top-link-title">
+                      <span className="top-link-dot" />
+                      <Typography variant="body2" noWrap title={link.short_url}>
+                        {link.short_url}
+                      </Typography>
+                      <strong>{link.total_clicks.toLocaleString()}</strong>
+                    </Box>
+                    <Box className="click-bar">
+                      <span
+                        style={{
+                          width: `${(link.total_clicks / maxClicks) * 100}%`
+                        }}
+                      />
+                    </Box>
                   </Box>
-                  <Box className="click-bar">
-                    <span
-                      style={{
-                        width: `${(link.total_clicks / maxClicks) * 100}%`
-                      }}
-                    />
-                  </Box>
+                ))
+              ) : (
+                <Box className="top-empty">
+                  <BarChartRoundedIcon />
+                  <Typography variant="body2" color="text.secondary">
+                    Click data will appear here as your links get visits.
+                  </Typography>
                 </Box>
-              ))
+              )
             ) : (
-              <Box className="top-empty">
-                <BarChartRoundedIcon />
-                <Typography variant="body2" color="text.secondary">
-                  Click data will appear here as your links get visits.
-                </Typography>
-              </Box>
+              <Typography color="error" variant="body2">
+                Workspace summary is unavailable.
+              </Typography>
             )}
           </CardContent>
         </Card>

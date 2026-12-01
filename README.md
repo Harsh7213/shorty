@@ -45,6 +45,24 @@ docker compose up --build -d
 
 Compose starts PostgreSQL, shorty-backend , shorty-frontend, RabbitMQ and Mailpit. The dashboard is available on port 80 at `http://localhost/` or `http://<server-host>/`; The local database is initialized automatically and stored in a named volume. The backend container receives its database connection and local Mailpit settings from Compose; `backend/.env` supplies the JWT secret and sender address. Registration and invitation requests commit an encrypted email job to the database outbox and return without waiting for SMTP. The dispatcher publishes jobs to RabbitMQ, and the worker retries SMTP delivery with exponential delays of 30 seconds, 1, 2, and 4 minutes; after five failed attempts, jobs move to the durable `shorty.email.dead` queue. To retry a failed job after fixing SMTP, get its ID with `SELECT id, last_error FROM shorty.email_outbox WHERE failed_at IS NOT NULL AND delivered_at IS NULL`, then run `go run . retry-failed-email <id>` from `backend/`. Mailpit accepts verification messages without delivering real email at `http://localhost:8025`.
 
+### Local Kubernetes development
+
+For Minikube deployments that automatically rebuild and roll out local code
+changes, install Minikube and `kubectl`, create `backend/.env`, then run:
+
+```bash
+./k8s/minikube/deploy.sh dev
+```
+
+Keep this command running while you develop. Changes under `backend/` or `web/`
+rebuild the affected image with Minikube's image builder and update its
+deployment automatically. The script forwards the frontend to
+`http://localhost:8081`, API docs to `http://localhost:8080/swagger/index.html`,
+and Mailpit to `http://localhost:8025`. Press Ctrl+C to stop watching; the
+port-forwards reconnect automatically if a rollout replaces their target pods.
+Kubernetes resources and the database remain in Minikube. Use
+`./k8s/minikube/deploy.sh up` for a one-time deployment instead.
+
 For production, create and populate separate ignored files from the production examples:
 
 ```bash

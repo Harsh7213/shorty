@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SubmitEvent } from 'react';
 import {
   Alert,
@@ -8,6 +8,10 @@ import {
   CardContent,
   CircularProgress,
   CssBaseline,
+  FormControl,
+  InputLabel,
+  MenuItem,
+  Select,
   Snackbar,
   TextField,
   ThemeProvider,
@@ -25,7 +29,11 @@ import {
   getLinkAnalytics,
   getOrganizationLinks,
   getOrganization,
+  getOrganizationSummary,
   hasSavedToken,
+  ORGANIZATION_LINK_PAGE_SIZE,
+  type LinkSortOrder,
+  type LinkStatusFilter,
   registerAccount,
   revokeShortLink,
   saveToken,
@@ -35,6 +43,7 @@ import {
 import type {
   Organization,
   OrganizationAnalytics,
+  OrganizationSummary,
   ShortLink,
   User
 } from './api/api';
@@ -68,11 +77,26 @@ function App() {
   const [booting, setBooting] = useState(hasSavedToken);
   const [retrySession, setRetrySession] = useState(0);
   const [dataRefreshTick, setDataRefreshTick] = useState(0);
+  const [summaryRefresh, setSummaryRefresh] = useState(0);
   const [sessionError, setSessionError] = useState('');
   const [user, setUser] = useState<User | null>(null);
   const [organizations, setOrganizations] = useState<Organization[]>([]);
   const [organizationId, setOrganizationId] = useState<number | ''>('');
   const [links, setLinks] = useState<ShortLink[]>([]);
+  const [totalLinks, setTotalLinks] = useState(0);
+  const [workspaceLinkCount, setWorkspaceLinkCount] = useState(0);
+  const [hasMoreLinks, setHasMoreLinks] = useState(false);
+  const [linksLoadingMore, setLinksLoadingMore] = useState(false);
+  const linkRequestVersion = useRef(0);
+  const loadMoreRequest = useRef(false);
+  const [summaryResult, setSummaryResult] = useState<{
+    organizationId: number;
+    summary: OrganizationSummary;
+  } | null>(null);
+  const [summaryFailure, setSummaryFailure] = useState<{
+    organizationId: number;
+    message: string;
+  } | null>(null);
   const [analytics, setAnalytics] = useState<OrganizationAnalytics | null>(
     null
   );
@@ -83,6 +107,13 @@ function App() {
   const [dataError, setDataError] = useState('');
   const [view, setView] = useState<DashboardView>('overview');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [linkStatusFilter, setLinkStatusFilter] =
+    useState<LinkStatusFilter>('all');
+  const [linkSortOrder, setLinkSortOrder] =
+    useState<LinkSortOrder>('recent');
+  const [analyticsClickSortOrder, setAnalyticsClickSortOrder] =
+    useState<Exclude<LinkSortOrder, 'recent'>>('clicks_desc');
   const [notice, setNotice] = useState<Notice | null>(null);
   const [linkDialogOpen, setLinkDialogOpen] = useState(false);
   const [organizationDialogOpen, setOrganizationDialogOpen] = useState(false);
@@ -92,6 +123,19 @@ function App() {
   const [organizationName, setOrganizationName] = useState('');
   const [saving, setSaving] = useState(false);
   const [currentTime, setCurrentTime] = useState(() => Date.now());
+  const linkSearchQuery =
+    view === 'links' || view === 'analytics' ? debouncedSearch : '';
+  const linkStatusQuery =
+    view === 'links' && linkStatusFilter !== 'all'
+      ? linkStatusFilter
+      : undefined;
+  const hasLinkFilters = Boolean(linkSearchQuery || linkStatusQuery);
+  const linkSortQuery =
+    view === 'analytics'
+      ? analyticsClickSortOrder
+      : view === 'links'
+        ? linkSortOrder
+        : 'recent';
 
   const selectedOrganization = organizations.find(
     (organization) => organization.id === organizationId
@@ -106,9 +150,51 @@ function App() {
     (selectedOrganization.owner_user_id === user?.id ||
       selectedOrganization.permissions.includes('link.manage'))
   );
+  const organizationSummaryError =
+    summaryFailure?.organizationId === organizationId
+      ? summaryFailure.message
+      : '';
+  const organizationSummary =
+    summaryResult?.organizationId === organizationId &&
+    !organizationSummaryError
+      ? summaryResult.summary
+      : null;
+  const organizationSummaryLoading = Boolean(
+    token && organizationId && !organizationSummary && !organizationSummaryError
+  );
+  const dashboardError = dataError || organizationSummaryError;
+
+  const handleViewChange = (nextView: DashboardView) => {
+    if (nextView !== view) setLinksLoading(true);
+    setView(nextView);
+  };
+
+  const handleLinkSearchChange = (nextSearch: string) => {
+    setLinksLoading(nextSearch.trim() !== debouncedSearch);
+    setSearch(nextSearch);
+  };
+
+  const handleLinkStatusChange = (nextStatus: LinkStatusFilter) => {
+    setLinksLoading(true);
+    setLinkStatusFilter(nextStatus);
+  };
+
+  const handleLinkSortChange = (nextSort: LinkSortOrder) => {
+    setLinksLoading(true);
+    setLinkSortOrder(nextSort);
+  };
+
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () => setDebouncedSearch(search.trim()),
+      250
+    );
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
     const handleUnauthorized = () => {
+      linkRequestVersion.current += 1;
       clearToken();
       setToken(false);
       setBooting(false);
@@ -116,7 +202,14 @@ function App() {
       setOrganizations([]);
       setOrganizationId('');
       setLinks([]);
+      setTotalLinks(0);
+      setWorkspaceLinkCount(0);
+      setHasMoreLinks(false);
       setLinksLoading(false);
+      setLinksLoadingMore(false);
+      loadMoreRequest.current = false;
+      setSummaryResult(null);
+      setSummaryFailure(null);
       setAnalytics(null);
       setAnalyticsLoading(false);
       setAnalyticsError('');
@@ -167,44 +260,138 @@ function App() {
 
   useEffect(() => {
     if (!token) return;
-    const timer = window.setInterval(
-      () => setDataRefreshTick((current) => current + 1),
-      DATA_REFRESH_INTERVAL_MS
-    );
+    const timer = window.setInterval(() => {
+      setLinksLoading(true);
+      setDataRefreshTick((current) => current + 1);
+    }, DATA_REFRESH_INTERVAL_MS);
     return () => window.clearInterval(timer);
   }, [token]);
 
   const loadLinks = useCallback(async () => {
     if (!token || !organizationId) return;
+    const requestVersion = ++linkRequestVersion.current;
+    setLinks([]);
+    setHasMoreLinks(false);
+    setLinksLoading(true);
+    setLinksLoadingMore(false);
     try {
-      setLinks(await getOrganizationLinks(organizationId));
+      const page = await getOrganizationLinks(organizationId, {
+        limit: ORGANIZATION_LINK_PAGE_SIZE,
+        offset: 0,
+        search: linkSearchQuery,
+        status: linkStatusQuery,
+        sort: linkSortQuery
+      });
+      if (requestVersion !== linkRequestVersion.current) return;
+      setLinks(page.links);
+      setTotalLinks(page.total_count);
+      setWorkspaceLinkCount(page.organization_count);
+      setHasMoreLinks(page.has_more);
+      setDataError('');
     } catch (error) {
-      setDataError(errorMessage(error));
+      if (requestVersion === linkRequestVersion.current) {
+        setDataError(errorMessage(error));
+      }
     } finally {
-      setLinksLoading(false);
+      if (requestVersion === linkRequestVersion.current) {
+        setLinksLoading(false);
+      }
     }
-  }, [organizationId, token]);
+  }, [linkSearchQuery, linkSortQuery, linkStatusQuery, organizationId, token]);
 
   useEffect(() => {
     if (!token || !organizationId) return;
     let active = true;
-    getOrganizationLinks(organizationId)
-      .then((result) => {
-        if (active) {
-          setLinks(result);
+    const requestVersion = ++linkRequestVersion.current;
+    getOrganizationLinks(organizationId, {
+      limit: ORGANIZATION_LINK_PAGE_SIZE,
+      offset: 0,
+      search: linkSearchQuery,
+      status: linkStatusQuery,
+      sort: linkSortQuery
+    })
+      .then((page) => {
+        if (active && requestVersion === linkRequestVersion.current) {
+          setLinks(page.links);
+          setTotalLinks(page.total_count);
+          setWorkspaceLinkCount(page.organization_count);
+          setHasMoreLinks(page.has_more);
           setDataError('');
         }
       })
       .catch((error: unknown) => {
-        if (active) setDataError(errorMessage(error));
+        if (active && requestVersion === linkRequestVersion.current) {
+          setDataError(errorMessage(error));
+        }
       })
       .finally(() => {
-        if (active) setLinksLoading(false);
+        if (active && requestVersion === linkRequestVersion.current) {
+          setLinksLoading(false);
+        }
       });
     return () => {
       active = false;
     };
-  }, [dataRefreshTick, organizationId, token]);
+  }, [
+    dataRefreshTick,
+    linkSearchQuery,
+    linkSortQuery,
+    linkStatusQuery,
+    organizationId,
+    token,
+    view
+  ]);
+
+  const loadMoreLinks = useCallback(async () => {
+    if (
+      !token ||
+      !organizationId ||
+      !hasMoreLinks ||
+      linksLoading ||
+      linksLoadingMore ||
+      loadMoreRequest.current ||
+      dataError
+    ) {
+      return;
+    }
+    const requestVersion = linkRequestVersion.current;
+    loadMoreRequest.current = true;
+    setLinksLoadingMore(true);
+    try {
+      const page = await getOrganizationLinks(organizationId, {
+        limit: ORGANIZATION_LINK_PAGE_SIZE,
+        offset: links.length,
+        search: linkSearchQuery,
+        status: linkStatusQuery,
+        sort: linkSortQuery
+      });
+      if (requestVersion !== linkRequestVersion.current) return;
+      setLinks((current) => [...current, ...page.links]);
+      setTotalLinks(page.total_count);
+      setWorkspaceLinkCount(page.organization_count);
+      setHasMoreLinks(page.has_more);
+    } catch (error) {
+      if (requestVersion === linkRequestVersion.current) {
+        setDataError(errorMessage(error));
+      }
+    } finally {
+      loadMoreRequest.current = false;
+      if (requestVersion === linkRequestVersion.current) {
+        setLinksLoadingMore(false);
+      }
+    }
+  }, [
+    dataError,
+    hasMoreLinks,
+    links.length,
+    linksLoading,
+    linksLoadingMore,
+    linkSearchQuery,
+    linkSortQuery,
+    linkStatusQuery,
+    organizationId,
+    token
+  ]);
 
   useEffect(() => {
     if (!token || !organizationId) {
@@ -227,22 +414,30 @@ function App() {
     return () => {
       active = false;
     };
-  }, [
-    analyticsRefresh,
-    dataRefreshTick,
-    organizationId,
-    token
-  ]);
+  }, [analyticsRefresh, dataRefreshTick, organizationId, token]);
 
-  const filteredLinks = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    if (!query) return links;
-    return links.filter((link) =>
-      [link.short_url, link.long_url, link.short_url_code].some((value) =>
-        value.toLowerCase().includes(query)
-      )
-    );
-  }, [links, search]);
+  useEffect(() => {
+    if (!token || !organizationId) return;
+    let active = true;
+    getOrganizationSummary(organizationId)
+      .then((result) => {
+        if (active) {
+          setSummaryResult({ organizationId, summary: result });
+          setSummaryFailure(null);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setSummaryFailure({
+            organizationId,
+            message: errorMessage(error)
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [dataRefreshTick, organizationId, retrySession, summaryRefresh, token]);
 
   const handleSignIn = async (email: string, password: string) => {
     const response = await signIn(email, password);
@@ -267,6 +462,7 @@ function App() {
   };
 
   const handleSignOut = () => {
+    linkRequestVersion.current += 1;
     clearToken();
     setToken(false);
     setBooting(false);
@@ -274,7 +470,14 @@ function App() {
     setOrganizations([]);
     setOrganizationId('');
     setLinks([]);
+    setTotalLinks(0);
+    setWorkspaceLinkCount(0);
+    setHasMoreLinks(false);
     setLinksLoading(false);
+    setLinksLoadingMore(false);
+    loadMoreRequest.current = false;
+    setSummaryResult(null);
+    setSummaryFailure(null);
     setAnalytics(null);
     setAnalyticsLoading(false);
     setAnalyticsError('');
@@ -320,6 +523,7 @@ function App() {
           ? new Date(linkForm.expiresAt).toISOString()
           : undefined
       );
+      setSummaryRefresh((value) => value + 1);
       setLinkDialogOpen(false);
       setLinkForm({ longUrl: '', expiresAt: '' });
       setLinksLoading(true);
@@ -379,6 +583,7 @@ function App() {
     try {
       const nextStatus = link.status === 'active' ? 'disabled' : 'active';
       const updated = await updateShortLink(link.short_url_code, nextStatus);
+      setSummaryRefresh((value) => value + 1);
       setLinks((current) =>
         current.map((item) =>
           item.id === link.id ? { ...item, status: updated.status } : item
@@ -397,6 +602,7 @@ function App() {
     if (!revokeTarget || !canManageLinks) return;
     try {
       await revokeShortLink(revokeTarget.short_url_code);
+      setSummaryRefresh((value) => value + 1);
       setLinks((current) =>
         current.map((item) =>
           item.id === revokeTarget.id ? { ...item, status: 'revoked' } : item
@@ -441,9 +647,9 @@ function App() {
         <Sidebar
           user={user}
           view={view}
-          linkCount={links.length}
+          linkCount={workspaceLinkCount}
           canManageUsers={canManageUsers}
-          onViewChange={setView}
+          onViewChange={handleViewChange}
           onSignOut={handleSignOut}
         />
 
@@ -457,7 +663,7 @@ function App() {
           />
 
           <Box className="page-content">
-            {dataError && (
+            {dashboardError && (
               <Alert
                 severity="error"
                 action={
@@ -468,6 +674,7 @@ function App() {
                       setBooting(true);
                       setLinksLoading(true);
                       setDataError('');
+                      setSummaryFailure(null);
                       setRetrySession((value) => value + 1);
                       void loadLinks();
                     }}
@@ -477,7 +684,7 @@ function App() {
                 }
                 sx={{ mb: 2 }}
               >
-                {dataError}
+                {dashboardError}
               </Alert>
             )}
             {organizations.length > 0 && !canManageLinks && (
@@ -515,11 +722,16 @@ function App() {
                   <OverviewPanel
                     userName={user.display_name || user.email.split('@')[0]}
                     canManageLinks={canManageLinks}
+                    summary={organizationSummary}
+                    summaryLoading={organizationSummaryLoading}
                     links={links}
                     linksLoading={linksLoading}
                     currentTime={currentTime}
                     onCreateLink={() => setLinkDialogOpen(true)}
-                    onViewAllLinks={() => setView('links')}
+                    onViewAllLinks={() => {
+                      setLinksLoading(true);
+                      setView('links');
+                    }}
                     onCopy={handleCopy}
                     onQRCode={handleQRCode}
                     onToggle={handleToggleLink}
@@ -535,24 +747,19 @@ function App() {
                             All links
                           </Typography>
                           <Typography variant="body2" color="text.secondary">
-                            {links.length} links in this workspace
+                            {totalLinks}{' '}
+                            {debouncedSearch || linkStatusFilter !== 'all'
+                              ? 'matching links'
+                              : 'links in this workspace'}
                           </Typography>
                         </Box>
-                        <TextField
-                          className="search-field"
-                          placeholder="Search links"
-                          value={search}
-                          onChange={(event) => setSearch(event.target.value)}
-                          slotProps={{
-                            input: {
-                              startAdornment: (
-                                <SearchRoundedIcon
-                                  fontSize="small"
-                                  sx={{ mr: 1, color: 'text.secondary' }}
-                                />
-                              )
-                            }
-                          }}
+                        <LinkListControls
+                          search={search}
+                          status={linkStatusFilter}
+                          sort={linkSortOrder}
+                          onSearchChange={handleLinkSearchChange}
+                          onStatusChange={handleLinkStatusChange}
+                          onSortChange={handleLinkSortChange}
                         />
                       </Box>
                       {linksLoading ? (
@@ -560,7 +767,18 @@ function App() {
                       ) : (
                         <LinkTable
                           canManageLinks={canManageLinks}
-                          links={filteredLinks}
+                          links={links}
+                          emptyTitle={
+                            hasLinkFilters ? 'No matching links' : undefined
+                          }
+                          emptyMessage={
+                            hasLinkFilters
+                              ? 'Try adjusting your search or status filter.'
+                              : undefined
+                          }
+                          hasMore={hasMoreLinks && !dataError}
+                          loadingMore={linksLoadingMore}
+                          onLoadMore={loadMoreLinks}
                           currentTime={currentTime}
                           onCopy={handleCopy}
                           onQRCode={handleQRCode}
@@ -581,8 +799,62 @@ function App() {
                     <LinkAnalyticsTable
                       organizationId={organizationId}
                       links={links}
-                      loading={analyticsLoading}
-                      error={analyticsError}
+                      hasMore={hasMoreLinks && !dataError}
+                      loadingMore={linksLoadingMore}
+                      onLoadMore={loadMoreLinks}
+                      loading={analyticsLoading || linksLoading}
+                      error={dataError || analyticsError}
+                      emptyMessage={
+                        linkSearchQuery
+                          ? 'No links match your search.'
+                          : 'Create a link to see its access graph here.'
+                      }
+                      controls={
+                        <Box className="links-controls">
+                          <FormControl
+                            size="small"
+                            className="analytics-click-filter"
+                          >
+                            <InputLabel id="analytics-click-sort-label">
+                              All-time clicks
+                            </InputLabel>
+                            <Select<Exclude<LinkSortOrder, 'recent'>>
+                              labelId="analytics-click-sort-label"
+                              label="All-time clicks"
+                              value={analyticsClickSortOrder}
+                              onChange={(event) => {
+                                setLinksLoading(true);
+                                setAnalyticsClickSortOrder(event.target.value);
+                              }}
+                            >
+                              <MenuItem value="clicks_desc">
+                                High to low
+                              </MenuItem>
+                              <MenuItem value="clicks_asc">
+                                Low to high
+                              </MenuItem>
+                            </Select>
+                          </FormControl>
+                          <TextField
+                            className="search-field"
+                            placeholder="Search links"
+                            value={search}
+                            onChange={(event) =>
+                              handleLinkSearchChange(event.target.value)
+                            }
+                            slotProps={{
+                              input: {
+                                startAdornment: (
+                                  <SearchRoundedIcon
+                                    fontSize="small"
+                                    sx={{ mr: 1, color: 'text.secondary' }}
+                                  />
+                                )
+                              }
+                            }}
+                          />
+                        </Box>
+                      }
                     />
                   </>
                 )}
@@ -655,6 +927,71 @@ function App() {
         ) : undefined}
       </Snackbar>
     </ThemeProvider>
+  );
+}
+
+function LinkListControls({
+  search,
+  status,
+  sort,
+  onSearchChange,
+  onStatusChange,
+  onSortChange
+}: {
+  search: string;
+  status: LinkStatusFilter;
+  sort: LinkSortOrder;
+  onSearchChange: (value: string) => void;
+  onStatusChange: (value: LinkStatusFilter) => void;
+  onSortChange: (value: LinkSortOrder) => void;
+}) {
+  return (
+    <Box className="links-controls">
+      <FormControl size="small" className="link-filter">
+        <InputLabel id="link-status-label">Status</InputLabel>
+        <Select<LinkStatusFilter>
+          labelId="link-status-label"
+          label="Status"
+          value={status}
+          onChange={(event) => onStatusChange(event.target.value)}
+        >
+          <MenuItem value="all">All statuses</MenuItem>
+          <MenuItem value="active">Active</MenuItem>
+          <MenuItem value="disabled">Disabled</MenuItem>
+          <MenuItem value="revoked">Revoked</MenuItem>
+          <MenuItem value="expired">Expired</MenuItem>
+        </Select>
+      </FormControl>
+      <FormControl size="small" className="link-sort">
+        <InputLabel id="link-sort-label">Sort by</InputLabel>
+        <Select<LinkSortOrder>
+          labelId="link-sort-label"
+          label="Sort by"
+          value={sort}
+          onChange={(event) => onSortChange(event.target.value)}
+        >
+          <MenuItem value="recent">Most recent</MenuItem>
+          <MenuItem value="clicks_desc">Clicks: high to low</MenuItem>
+          <MenuItem value="clicks_asc">Clicks: low to high</MenuItem>
+        </Select>
+      </FormControl>
+      <TextField
+        className="search-field"
+        placeholder="Search links"
+        value={search}
+        onChange={(event) => onSearchChange(event.target.value)}
+        slotProps={{
+          input: {
+            startAdornment: (
+              <SearchRoundedIcon
+                fontSize="small"
+                sx={{ mr: 1, color: 'text.secondary' }}
+              />
+            )
+          }
+        }}
+      />
+    </Box>
   );
 }
 
